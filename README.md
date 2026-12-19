@@ -1,100 +1,103 @@
-# Loan Default Prediction
+# Credit Risk Prediction System
 
-A machine learning project that predicts the probability of loan default using LendingClub data (2007–2018). Five models are compared. The deployed model is a tuned, calibrated LightGBM with a cost-weighted decision threshold. An interactive Streamlit dashboard explains each prediction with SHAP.
+<!-- DEMO LINK: after deploying on Streamlit Community Cloud, replace this comment with:
+**[Try the live app](https://YOUR-APP-NAME.streamlit.app)** -->
 
-## Project Structure
+**When someone applies for a loan, how likely are they to stop paying it back, and is the loan still worth making?**
 
-```
-├── lending_club_models.ipynb   # EDA, feature engineering, training, evaluation, artifact export
-├── app.py                      # Streamlit dashboard for real-time default-risk prediction
-├── model_artifacts.joblib      # Trained LightGBM + isotonic calibrator + encoders + threshold
-├── requirements.txt            # Python dependencies
-├── eda_*.png                   # Exploratory data analysis plots
-├── evaluation_*.png            # Per-model ROC / PR / confusion-matrix plots
-├── calibration_curve.png       # Reliability curve after isotonic calibration
-├── cost_threshold_analysis.png # Expected cost vs. decision threshold
-├── base_rate_shift_diagnosis.png
-├── lgbm_feature_importance.png
-└── shap_*.png                  # Global and local SHAP explanations
-```
+This project answers both questions using real loans from LendingClub, a US company that let investors fund personal loans. A machine learning model estimates each borrower's risk of default. A simple profit rule then turns that risk into an approve or reject recommendation, and a web app shows the reasons behind it.
 
-## Pipeline
+![The app: an applicant's risk, the recommendation and the factors behind it](docs/figures/app_screenshot.png)
 
-1. **Data:** the notebook loads the LendingClub accepted-loans file and keeps only resolved loans (Fully Paid or Charged Off/Default). It drops leaky post-origination columns such as `recoveries`. It then takes the 500,000 most recent loans.
-2. **Right-censoring check:** recently issued loans have not had time to default, so default rates fall at the end of the data window (see `base_rate_shift_diagnosis.png`). The notebook only uses loans whose full term has elapsed by the data cutoff.
-3. **Feature engineering:** 33 features in total. The engineered ones include the income-to-loan, payment-to-income, credit-utilization and open-to-total-accounts ratios, credit history length, total payment, and the `util × DTI` and `rate × DTI` interactions.
-4. **Time-based split:** train, validation and test sets are split in date order (70 / 15 / 15), not randomly. Hyperparameter search uses `TimeSeriesSplit` cross-validation.
-5. **Models:** Logistic Regression, Decision Tree and Random Forest are tuned with randomized search. LightGBM is tuned with Optuna (30 trials, GPU, early stopping). CatBoost is also trained on GPU.
-6. **Calibration:** isotonic regression, fitted on the validation set.
-7. **Threshold:** the decision threshold minimizes expected cost, assuming a missed default costs 5× a wrongly rejected good loan.
-8. **Explainability:** SHAP summary, bar and waterfall plots.
+## Results
 
-## Results (held-out test set, 75,000 loans)
+The model was tested on 88,669 loans issued after all the loans it learned from.
+
+| | This model | LendingClub's own grade |
+|---|---|---|
+| Ranking risk (AUC) | **0.714** | 0.682 |
+| Profit on the test loans | **$10.7M** | $5.4M at best |
+
+- **AUC** measures ranking. Given one borrower who defaulted and one who repaid, the model rates the defaulter as riskier about 71% of the time. Guessing would score 50%.
+- **Profit** assumes the lender pays 4% a year for its money. Approving everyone would have lost $2.3M. The grade's figure uses its best possible cutoff, picked with hindsight.
+
+### What these results don't show
+
+- **The model might not beat LendingClub's grade in real use.** It learned from loans whose outcomes were only known years later. Trained only on outcomes a lender would have had at the time, it scored 0.661, below the grade's 0.674.
+- **Profit depends on the 4% assumption.** With cheaper money, nearly every loan is worth making and the model adds little. At 6%, its profit is close to zero.
+- **It covers 36-month loans from 2013 to 2015 only**, and only applicants LendingClub had already approved.
+- **The borrower's state is left out on purpose.** Including it raised AUC by only 0.002 and profit by $0.3M, but widened the gap in approval rates between states from 8 to 36 points ([chart](docs/figures/state_ablation.png)). Location can stand in for protected traits, so the small gain wasn't worth it.
+
+## How it works
+
+1. **Collect finished loans.** Keep loans whose full term has ended, so the outcome is known, and use the latest 500,000.
+2. **Describe each loan.** 76 facts known on the day it was issued, such as income, credit score, debt, loan amount and recent credit activity.
+3. **Learn from the past, test on the future.** Train on loans up to July 2015, adjust on August and September, and test on October to December.
+4. **Compare models.** Five types were trained. LightGBM, which combines many small decision trees, did best.
+5. **Make the probabilities honest.** Calibration adjusts the scores so that, of the loans given a 20% risk, about 20% really default.
+6. **Decide.** Approve a loan if its risk is below its *break-even point*: the risk at which the expected interest no longer covers the expected loss.
+
+![Profit on the test loans under different approval rules](docs/figures/cost_threshold_analysis.png)
+
+*Rejecting too many or too few loans both cost money. The break-even rule (green) gets close to the best possible single cutoff without having to search for it.*
+
+## Why it's built this way
+
+| Decision | Reason |
+|---|---|
+| Use only loans whose full term has ended | A recent loan that is already closed was usually repaid early, since defaults take time to appear. Including recent loans makes lending look safer than it is |
+| Split by date, not at random | A real model always predicts the future from the past |
+| Exclude anything recorded after the loan was issued | Payments and recoveries reveal the answer. A model using them looks excellent in testing and is useless in practice |
+| Keep blanks as blanks | "Months since last missed payment" is empty for people who never missed one. Filling it in would erase good news |
+| Measure losses instead of assuming them | An earlier version assumed a default costs 5 times a missed good loan. Real payments show a default loses about 37% of the loan, because most borrowers pay for a while first |
+| Use one model, not a blend | Combining three model types improved AUC by only 0.002, not enough to justify the extra complexity |
+
+## All models compared
 
 | Model | ROC-AUC | PR-AUC | Brier | KS |
 |---|---|---|---|---|
-| CatBoost | 0.7167 | 0.3368 | 0.2088 | 0.3192 |
-| **LightGBM (Tuned)** | 0.7158 | **0.3373** | 0.2057 | 0.3141 |
-| Random Forest | 0.7105 | 0.3218 | 0.1959 | 0.3058 |
-| Logistic Regression | 0.7056 | 0.3149 | 0.2089 | 0.2992 |
-| Decision Tree | 0.6911 | 0.2967 | 0.2234 | 0.2834 |
+| **LightGBM (used in the app)** | **0.7142** | 0.2954 | **0.1169** | **0.3132** |
+| CatBoost | 0.7132 | **0.2964** | 0.1171 | 0.3115 |
+| Logistic Regression | 0.7083 | 0.2887 | 0.1174 | 0.3039 |
+| Random Forest | 0.7048 | 0.2885 | 0.1182 | 0.2967 |
+| Decision Tree | 0.6871 | 0.2586 | 0.1197 | 0.2736 |
+| LendingClub's grade alone | 0.6818 | 0.2550 | 0.1200 | 0.2645 |
 
-The test-set default rate is 17.1%, which is the PR-AUC of a random model.
+PR-AUC measures how well the model picks out defaulters; guessing would score 0.148. Brier is the error in the probabilities, so lower is better. KS is how far apart the scores of defaulters and repayers are. The 95% confidence interval for LightGBM's AUC is 0.710 to 0.719.
 
-**Deployed model: calibrated LightGBM**
+## Run it
 
-| Metric | Value |
-|---|---|
-| Test ROC-AUC | 0.7156 (95% bootstrap CI: 0.7106–0.7202) |
-| Cost-optimal threshold | 0.1655 (5:1 cost ratio) |
-| Default recall at threshold | 0.79 |
-| Default precision at threshold | 0.25 |
-| F1-optimal threshold (for reference) | 0.2353 (F1 = 0.475) |
-
-LightGBM was deployed instead of CatBoost: their AUCs are within noise of each other, and LightGBM had the slightly higher PR-AUC, the better Brier score and faster inference. The threshold deliberately favors catching defaults (high recall) over precision, because a missed default costs far more than a rejected good loan.
-
-## Dataset
-
-The raw data is not included in this repository due to file size. Download from Kaggle:
-
-- [LendingClub Accepted Loans 2007–2018](https://www.kaggle.com/datasets/wordsforthewise/lending-club)
-
-Place `accepted_2007_to_2018Q4.csv.gz` in a `dataset/` folder before running the notebook.
-
-## Setup
+The trained model is included, so the app works without downloading any data.
 
 ```bash
-# 1. Clone the repo
-git clone https://github.com/am4nsingh/Loan-Default-Prediction.git
-cd Loan-Default-Prediction
-
-# 2. Install dependencies
+git clone https://github.com/am4nsingh/Credit-Risk-Prediction-System.git
+cd Credit-Risk-Prediction-System
 pip install -r requirements.txt
-
-# 3. (Optional) Retrain — run the notebook end-to-end; it regenerates model_artifacts.joblib
-jupyter notebook lending_club_models.ipynb
-
-# 4. Launch the dashboard (works out of the box with the committed model_artifacts.joblib)
 streamlit run app.py
 ```
 
-## Dashboard
+Enter an applicant's details and press **Calculate Default Risk**. Credit-report details the app doesn't ask for are filled with typical values, so treat it as a demonstration, not a lending tool.
 
-Enter the applicant's details in the sidebar: sub-grade, interest rate, loan amount, installment, term, income, DTI, employment length, home ownership, purpose, credit history, revolving utilization and recent inquiries. The app then shows:
+### Retrain the model
 
-- the calibrated probability of default,
-- an approve or reject recommendation, based on the saved cost-optimal threshold,
-- a SHAP waterfall plot of the factors driving that prediction.
+1. Download the [LendingClub data from Kaggle](https://www.kaggle.com/datasets/wordsforthewise/lending-club) and put `accepted_2007_to_2018Q4.csv.gz` in a folder named `dataset/`.
+2. Open `lending_club_models.ipynb` and run every cell except the second and third, which download and unzip the same data.
 
-## Tech Stack
+Training uses an NVIDIA GPU by default. To use the CPU instead, set the environment variable `LC_DEVICE=cpu` first. A full CPU run took about 16 minutes on a laptop with 16 GB of memory.
 
-- Python, Pandas, NumPy
-- scikit-learn, LightGBM, CatBoost, Optuna
-- SHAP
-- Matplotlib, Seaborn
-- Streamlit
-- Joblib
+## What's in the repository
+
+| File | Purpose |
+|---|---|
+| `lending_club_models.ipynb` | The full training process, from raw data to saved model |
+| `app.py` | The web app |
+| `credit_risk.py` | Calibration and break-even formulas shared by the notebook and the app |
+| `model_artifacts.joblib` | The trained model and everything the app needs to use it |
+| `experiments/` | Scripts for the comparisons that led to the final design |
+| `docs/figures/` | All charts |
+
+Built with Python, pandas, scikit-learn, LightGBM, CatBoost, Optuna, SHAP and Streamlit.
 
 ## Author
 
-**Aman Singh** — [github.com/am4nsingh](https://github.com/am4nsingh)
+**Aman Singh** · [github.com/am4nsingh](https://github.com/am4nsingh)

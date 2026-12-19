@@ -36,3 +36,9 @@ catboost_info/
 # OS
 .DS_Store
 Thumbs.db
+
+# Experiment caches (rebuilt by the scripts in experiments/)
+experiments/preds/
+experiments/*.parquet
+experiments/*.npy
+experiments/*.json

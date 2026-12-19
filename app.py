@@ -4,53 +4,27 @@ import pandas as pd
 import numpy as np
 import shap
 import traceback
-import os
+from credit_risk import break_even_pd, monthly_installment
 
 # --- 1. Load All Artifacts (Cached for speed) ---
 
 @st.cache_resource
 def load_artifacts():
-    """Loads model artifacts, falling back to individual files if the bundle fails."""
-    model = iso_cal = imputation_values = None
-    categorical_features = feature_columns = label_encoders = None
-    optimal_threshold = 0.3
-
-    def _load_individual():
-        m = joblib.load('lgbm_model.joblib')
-        ic = joblib.load('iso_calibrator.joblib') if os.path.exists('iso_calibrator.joblib') else None
-        iv = joblib.load('imputation_values.joblib')
-        cf = joblib.load('categorical_features.joblib')
-        fc = joblib.load('feature_columns.joblib')
-        le = joblib.load('label_encoders.joblib')
-        return m, ic, iv, cf, fc, le
-
+    """Load the single bundle written by the notebook. Returns None if it cannot be read."""
     try:
-        if os.path.exists('model_artifacts.joblib'):
-            try:
-                artifacts = joblib.load('model_artifacts.joblib')
-                model = artifacts['model']
-                iso_cal = artifacts.get('iso_calibrator')
-                imputation_values = artifacts['imputation_values']
-                categorical_features = artifacts['categorical_features']
-                feature_columns = artifacts['feature_columns']
-                label_encoders = artifacts['label_encoders']
-                optimal_threshold = artifacts.get('optimal_threshold', 0.3)
-            except Exception:
-                model, iso_cal, imputation_values, categorical_features, feature_columns, label_encoders = _load_individual()
-        else:
-            model, iso_cal, imputation_values, categorical_features, feature_columns, label_encoders = _load_individual()
-
+        return joblib.load('model_artifacts.joblib')
     except Exception as e:
         st.error(f"Error loading artifacts: {e}")
         st.code(traceback.format_exc())
-        return (None,) * 7
+        return None
 
-    return model, iso_cal, imputation_values, categorical_features, feature_columns, label_encoders, optimal_threshold
 
-# Load artifacts
-model, ISO_CALIBRATOR, IMPUTATION_VALUES, CAT_FEATURES, FEATURE_COLS, LABEL_ENCODERS, OPTIMAL_THRESHOLD = load_artifacts()
-
-all_artifacts_loaded = all(v is not None for v in [model, IMPUTATION_VALUES, CAT_FEATURES, FEATURE_COLS, LABEL_ENCODERS])
+ART = load_artifacts()
+all_artifacts_loaded = ART is not None
+if all_artifacts_loaded:
+    model, CALIBRATOR, ECONOMICS = ART['model'], ART['calibrator'], ART['economics']
+    IMPUTATION_VALUES, CAT_FEATURES = ART['imputation_values'], ART['categorical_features']
+    FEATURE_COLS, LABEL_ENCODERS = ART['feature_columns'], ART['label_encoders']
 
 # --- 2. App Title and Sidebar ---
 st.set_page_config(layout="wide")
@@ -66,8 +40,15 @@ if all_artifacts_loaded:
     sub_grade = st.sidebar.selectbox("Sub-Grade", SUB_GRADES, index=SUB_GRADES.index('C1'))
     int_rate = st.sidebar.slider("Interest Rate (%)", 5.0, 30.0, 12.5, 0.1)
     loan_amnt = st.sidebar.number_input("Loan Amount ($)", 500, 40000, 10000, 100)
-    installment = st.sidebar.number_input("Monthly Installment ($)", 10.0, 1500.0, 300.0, 10.0)
-    term = st.sidebar.select_slider("Loan Term", ["36 months", "60 months"])
+    # Derived, not typed in: the payment follows from amount, rate and term
+    installment = monthly_installment(loan_amnt, int_rate)
+    st.sidebar.caption(f"Monthly installment: ${installment:,.2f}")
+    # Only 36-month loans are supported. The model is trained on fully matured loans, and
+    # 60-month loans need until Dec 2013 to mature, so they are ~2% of training data and
+    # absent from the validation/test sets used for calibration, threshold and evaluation.
+    term = "36 months"
+    st.sidebar.text_input("Loan Term", term, disabled=True)
+    st.sidebar.caption("60-month loans are not supported: too few matured 60-month loans to train and validate on.")
     annual_inc = st.sidebar.number_input("Annual Income ($)", 10000, 2000000, 75000, 100)
     dti = st.sidebar.slider("Debt-to-Income Ratio (DTI)", 0.0, 50.0, 15.0, 0.1)
     emp_length = st.sidebar.selectbox("Employment Length", ['10+ years', '2 years', '3 years', '< 1 year', '1 year',
@@ -77,6 +58,9 @@ if all_artifacts_loaded:
     credit_history_days = st.sidebar.number_input("Credit History (Days)", 300, 10000, 4500, 10)
     revol_util = st.sidebar.slider("Revolving Utilization (%)", 0.0, 100.0, 50.0, 0.1)
     inq_last_6mths = st.sidebar.number_input("Inquiries in Last 6 Months", 0, 10, 1, 1)
+    fico = st.sidebar.slider("FICO Score (midpoint of reported range)", 660, 850, 700, 5)
+    st.sidebar.caption("Other credit-bureau attributes (open accounts, utilization, recent inquiries, etc.) "
+                       "default to typical values; unreported ones are treated as missing.")
 
     # --- 4. Preprocessing and Prediction Function ---
     def predict_default_risk(input_data):
@@ -125,18 +109,16 @@ if all_artifacts_loaded:
             if col in df_processed.columns:
                 le = LABEL_ENCODERS[col]
                 val = str(df_processed[col].iloc[0])
+                val = 'Missing' if val == 'n/a' else val
                 if val in le.classes_:
                     df_processed[col] = le.transform([val])[0]
                 else:
                     df_processed[col] = -1
                 df_processed[col] = df_processed[col].astype('int32')
 
-        # 5. Predict — raw proba then calibrate with isotonic regression
+        # 5. Predict — raw proba then calibrate
         raw_proba = model.predict_proba(df_processed)[:, 1][0]
-        if ISO_CALIBRATOR is not None:
-            calibrated_proba = float(ISO_CALIBRATOR.transform([raw_proba])[0])
-        else:
-            calibrated_proba = raw_proba
+        calibrated_proba = float(CALIBRATOR.transform([raw_proba])[0])
         return calibrated_proba, df_processed
 
     # --- 5. Display Prediction and Explanation ---
@@ -154,10 +136,13 @@ if all_artifacts_loaded:
             'purpose': purpose,
             'credit_history_days': credit_history_days,
             'revol_util': revol_util,
-            'inq_last_6mths': inq_last_6mths
+            'inq_last_6mths': inq_last_6mths,
+            'fico': fico
         }
 
         prob, processed_df = predict_default_risk(user_input)
+        # Highest default risk at which this particular loan still breaks even
+        threshold = float(break_even_pd(loan_amnt, installment * 36, **ECONOMICS))
 
         col1, col2 = st.columns([1, 2])
 
@@ -165,12 +150,15 @@ if all_artifacts_loaded:
             st.header("Risk Profile")
             st.metric("Probability of Default", f"{prob:.2%}")
 
-            if prob > OPTIMAL_THRESHOLD:
-                st.error("High Risk (Above Threshold)")
-                st.write(f"This applicant's risk ({prob:.2%}) is above the {OPTIMAL_THRESHOLD:.2%} threshold. **Rejection Recommended.**")
+            if prob > threshold:
+                st.error("High Risk (Above Break-Even)")
+                st.write(f"This applicant's risk ({prob:.2%}) is above the {threshold:.2%} break-even point for this loan. **Rejection Recommended.**")
             else:
-                st.success("Low Risk (Below Threshold)")
-                st.write(f"This applicant's risk ({prob:.2%}) is below the {OPTIMAL_THRESHOLD:.2%} threshold. **Approval Recommended.**")
+                st.success("Low Risk (Below Break-Even)")
+                st.write(f"This applicant's risk ({prob:.2%}) is below the {threshold:.2%} break-even point for this loan. **Approval Recommended.**")
+
+            st.caption(f"The break-even point assumes a funding cost of {ECONOMICS['funding_cost']:.0%} a year. "
+                       "This is an assumption, not a measured figure; a higher cost means fewer approvals.")
 
             st.subheader("Key Applicant Inputs")
             st.json(user_input)
